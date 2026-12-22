@@ -455,6 +455,131 @@ export class FacebookOAuthProvider implements OAuthProvider {
   }
 }
 
+/**
+ * GitHub sign-in (OAuth 2 with PKCE). GitHub is not OpenID Connect, so the
+ * profile comes from the REST API; the email is the primary verified address
+ * from /user/emails when the token may read it, else the public profile email
+ * marked unverified (never auto-linked).
+ */
+export class GitHubOAuthProvider implements OAuthProvider {
+  readonly name = "github";
+  readonly issuer = "https://github.com";
+  readonly scopes = ["read:user", "user:email"] as const;
+  readonly capabilities: OAuthProviderCapabilities = {
+    authorization_code: true,
+    pkce: true,
+    identity_linking: true,
+  };
+
+  readonly clientId: string;
+  private readonly clientSecret: string;
+  private readonly providerFetch: typeof fetch;
+
+  constructor(options: { readonly clientId: string; readonly clientSecret: string; readonly customFetch?: typeof fetch }) {
+    const captured = captureFacebookOptions(options);
+    this.clientId = validString(captured.clientId, "GitHub client ID");
+    this.clientSecret = validString(captured.clientSecret, "GitHub client secret");
+    this.providerFetch = captured.customFetch === undefined
+      ? fetch
+      : captureBoundaryFunction(captured.customFetch, "GitHub custom fetch") as typeof fetch;
+  }
+
+  async authorizationUrl(input: OAuthProviderAuthorizationInput): Promise<string> {
+    try {
+      if (input.codeChallengeMethod !== "S256") throw new OAuthProviderError("Invalid PKCE method");
+      const url = new URL("https://github.com/login/oauth/authorize");
+      url.searchParams.set("client_id", input.clientId);
+      url.searchParams.set("redirect_uri", input.redirectUri);
+      url.searchParams.set("state", input.state);
+      url.searchParams.set("scope", input.scopes.join(" "));
+      url.searchParams.set("code_challenge", input.codeChallenge);
+      url.searchParams.set("code_challenge_method", "S256");
+      url.searchParams.set("allow_signup", "true");
+      return url.toString();
+    } catch (error) {
+      if (error instanceof OAuthProviderError) throw error;
+      throw new OAuthProviderError();
+    }
+  }
+
+  private async api(path: string, accessToken: string): Promise<{ ok: boolean; body: unknown }> {
+    const response = await this.providerFetch("https://api.github.com" + path, {
+      method: "GET",
+      headers: { accept: "application/vnd.github+json", authorization: "Bearer " + accessToken, "user-agent": "mrjim-auth", "x-github-api-version": "2022-11-28" },
+    });
+    return { ok: response.ok, body: await response.json().catch(() => null) };
+  }
+
+  async exchange(input: OAuthProviderExchangeInput): Promise<OAuthProviderProfile> {
+    try {
+      if (!/^[A-Za-z0-9._~-]{43,128}$/.test(input.codeVerifier)) {
+        throw new OAuthProviderError("Invalid PKCE verifier");
+      }
+      const tokenResponse = await this.providerFetch("https://github.com/login/oauth/access_token", {
+        method: "POST",
+        headers: { accept: "application/json", "content-type": "application/json" },
+        body: JSON.stringify({
+          client_id: this.clientId,
+          client_secret: this.clientSecret,
+          code: input.code,
+          redirect_uri: input.redirectUri,
+          code_verifier: input.codeVerifier,
+        }),
+      });
+      const tokenPayload: unknown = await tokenResponse.json();
+      if (!tokenResponse.ok || tokenPayload === null || typeof tokenPayload !== "object" || Array.isArray(tokenPayload)) {
+        throw new OAuthProviderError("GitHub token exchange failed");
+      }
+      const accessToken = (tokenPayload as Record<string, unknown>).access_token;
+      if (typeof accessToken !== "string" || accessToken.length < 1 || accessToken.length > 4096) {
+        throw new OAuthProviderError("GitHub access token is malformed");
+      }
+
+      const user = await this.api("/user", accessToken);
+      if (!user.ok || user.body === null || typeof user.body !== "object" || Array.isArray(user.body)) {
+        throw new OAuthProviderError("GitHub profile request failed");
+      }
+      const profile = user.body as Record<string, unknown>;
+      const id = profile.id;
+      if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) throw new OAuthProviderError("GitHub subject is missing");
+      const subject = String(id);
+
+      let email: string | null = null;
+      let emailVerified = false;
+      const emails = await this.api("/user/emails", accessToken).catch(() => ({ ok: false, body: null }));
+      if (emails.ok && Array.isArray(emails.body)) {
+        const entries = emails.body.filter((entry): entry is Record<string, unknown> => entry !== null && typeof entry === "object");
+        const primary = entries.find((entry) => entry.primary === true && entry.verified === true && typeof entry.email === "string")
+          ?? entries.find((entry) => entry.verified === true && typeof entry.email === "string");
+        if (primary !== undefined) {
+          email = primary.email as string;
+          emailVerified = true;
+        }
+      }
+      if (email === null && typeof profile.email === "string" && profile.email.trim() !== "") email = profile.email;
+
+      return {
+        provider: this.name,
+        subject,
+        issuer: this.issuer,
+        email,
+        emailVerified,
+        claims: sanitizeIdentityData({
+          sub: subject,
+          email: email ?? undefined,
+          email_verified: email === null ? undefined : emailVerified,
+          name: typeof profile.name === "string" && profile.name.trim() !== "" ? profile.name : typeof profile.login === "string" ? profile.login : undefined,
+          preferred_username: typeof profile.login === "string" ? profile.login : undefined,
+          picture: typeof profile.avatar_url === "string" ? profile.avatar_url : undefined,
+        }),
+      };
+    } catch (error) {
+      if (error instanceof OAuthProviderError) throw error;
+      throw new OAuthProviderError("GitHub validation failed");
+    }
+  }
+}
+
 /** Compatibility alias using the specification's generic-provider wording. */
 export const GenericOidcProvider = OidcOAuthProvider;
 

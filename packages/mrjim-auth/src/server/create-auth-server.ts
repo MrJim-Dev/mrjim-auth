@@ -21,7 +21,7 @@ import {
 import { EmailService } from "./email.js";
 import { OneTimeTokenService } from "./one-time-tokens.js";
 import { OAuthService } from "./oauth.js";
-import { FacebookOAuthProvider, GoogleOAuthProvider, OidcOAuthProvider, type OAuthProvider } from "./oauth-providers.js";
+import { FacebookOAuthProvider, GitHubOAuthProvider, GoogleOAuthProvider, OidcOAuthProvider, type OAuthProvider } from "./oauth-providers.js";
 import { PasswordService } from "./passwords.js";
 import { SessionService } from "./sessions.js";
 import { TokenService } from "./tokens.js";
@@ -67,6 +67,7 @@ const SERVER_OPTION_MEMBERS = [
   "accessTokenTtlSeconds",
   "refreshTokenTtlSeconds",
   "refreshReuseGraceSeconds",
+  "oauthEmailAutoLink",
   "slidingSessionExpiry",
 ] as const;
 
@@ -297,6 +298,8 @@ function snapshotOAuth(value: unknown): Record<string, unknown> {
   if (google !== undefined) configObjectDefineProperty(copy, "google", { configurable: false, enumerable: true, writable: false, value: snapshotOAuthClient(google, "oauth.google", false) });
   const facebook = configMember(value, "facebook", "oauth.facebook", false);
   if (facebook !== undefined) configObjectDefineProperty(copy, "facebook", { configurable: false, enumerable: true, writable: false, value: snapshotOAuthClient(facebook, "oauth.facebook", false) });
+  const github = configMember(value, "github", "oauth.github", false);
+  if (github !== undefined) configObjectDefineProperty(copy, "github", { configurable: false, enumerable: true, writable: false, value: snapshotOAuthClient(github, "oauth.github", false) });
   const oidc = configMember(value, "oidc", "oauth.oidc", false);
   if (oidc !== undefined) configObjectDefineProperty(copy, "oidc", { configurable: false, enumerable: true, writable: false, value: snapshotOAuthClient(oidc, "oauth.oidc", true) });
   return configObjectFreeze(copy);
@@ -398,6 +401,12 @@ function createProviders(options: AuthServerOptions): readonly OAuthProvider[] {
       clientSecret: secretString(configured.facebook.clientSecret),
     }), "OAuth providers");
   }
+  if (configured.github !== undefined) {
+    defineBoundaryArrayValue(providers, providers.length, new GitHubOAuthProvider({
+      clientId: configured.github.clientId,
+      clientSecret: secretString(configured.github.clientSecret),
+    }), "OAuth providers");
+  }
   if (configured.google !== undefined) {
     defineBoundaryArrayValue(providers, providers.length, new GoogleOAuthProvider({
       clientId: configured.google.clientId,
@@ -478,6 +487,7 @@ function createDefaultServices(
     allowedRedirects,
     defaultRedirect,
     callbackBaseUrl: options.baseUrl,
+    ...(options.oauthEmailAutoLink === undefined ? {} : { allowVerifiedEmailAutoLink: options.oauthEmailAutoLink }),
     ...(options.authorization?.defaultRoleKeys === undefined ? {} : { defaultRoleKeys: options.authorization.defaultRoleKeys }),
     clock,
   });
