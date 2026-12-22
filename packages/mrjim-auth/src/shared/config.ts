@@ -437,6 +437,14 @@ export const authServerOptionsSchema = z
       .min(3_600)
       .max(90 * 24 * 60 * 60)
       .default(30 * 24 * 60 * 60),
+    /**
+     * Seconds after a refresh token is rotated during which presenting it again
+     * is answered with `conflict` instead of revoking the session. Covers
+     * several tabs refreshing at once. 0 (the default) treats every replay as theft.
+     */
+    refreshReuseGraceSeconds: z.number().int().min(0).max(300).optional(),
+    /** Extend a session's lifetime on every refresh, so only idle sessions expire. */
+    slidingSessionExpiry: z.boolean().optional(),
   })
   .superRefine((options, context) => {
     if (options.signingKeys.keys[options.signingKeys.activeKeyId] === undefined) {

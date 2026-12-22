@@ -153,7 +153,7 @@ function signingKey(): string {
     .export({ type: "pkcs8", format: "pem" }).toString();
 }
 
-function tokenServices(currentRepository: AuthRepository = requireRepository()): {
+function tokenServices(currentRepository: AuthRepository = requireRepository(), extra: { refreshReuseGraceSeconds?: number; slidingSessionExpiry?: boolean } = {}): {
   readonly tokens: TokenService;
   readonly sessions: SessionService;
 } {
@@ -166,7 +166,7 @@ function tokenServices(currentRepository: AuthRepository = requireRepository()):
   });
   return {
     tokens,
-    sessions: new SessionService({ repository: currentRepository, tokens, clock: () => now }),
+    sessions: new SessionService({ repository: currentRepository, tokens, clock: () => now, ...extra }),
   };
 }
 
@@ -366,6 +366,43 @@ describe("Task 14 authentication abuse acceptance paths", () => {
     );
     expect(audit.rows[0]).toMatchObject({ action: "session.refresh_reused" });
     expect(JSON.stringify(audit.rows[0]?.metadata)).not.toContain(created.refresh_token);
+  });
+
+  it("turns away a replay seconds after rotation without ending the session", async () => {
+    const user = await requireRepository().users.create({ email: `refresh-race-${randomUUID()}@example.com` });
+    const { sessions } = tokenServices(requireRepository(), { refreshReuseGraceSeconds: 60 });
+    const created = unwrap(await sessions.create(user, { ip_address: "198.51.100.21", user_agent: "security-test" }));
+    const rotated = unwrap(await sessions.refresh(created.refresh_token));
+
+    const late = await sessions.refresh(created.refresh_token);
+    expect(late).toMatchObject({ data: null, error: { code: "conflict", status: 409 } });
+    const next = unwrap(await sessions.refresh(rotated.refresh_token));
+    expect(next.refresh_token).not.toBe(rotated.refresh_token);
+    expect(next.expires_at).toBeGreaterThan(Math.floor(now.getTime() / 1000));
+  });
+
+  it("still revokes a replay that arrives after the grace window", async () => {
+    const user = await requireRepository().users.create({ email: `refresh-late-${randomUUID()}@example.com` });
+    const { sessions } = tokenServices(requireRepository(), { refreshReuseGraceSeconds: 60 });
+    const created = unwrap(await sessions.create(user, { ip_address: "198.51.100.23", user_agent: "security-test" }));
+    unwrap(await sessions.refresh(created.refresh_token));
+    const sid = (JSON.parse(Buffer.from(created.access_token.split(".")[1]!, "base64url").toString("utf8")) as { sid: string }).sid;
+    await requirePool().query("UPDATE auth.refresh_tokens SET used_at = used_at - interval '5 minutes' WHERE used_at IS NOT NULL AND session_id = $1", [sid]);
+    expect(await sessions.refresh(created.refresh_token)).toMatchObject({ data: null, error: { code: "refresh_token_reused", status: 401 } });
+  });
+
+  it("extends the session lifetime on every refresh", async () => {
+    const user = await requireRepository().users.create({ email: `refresh-slide-${randomUUID()}@example.com` });
+    const { sessions } = tokenServices(requireRepository(), { slidingSessionExpiry: true });
+    const created = unwrap(await sessions.create(user, { ip_address: "198.51.100.22", user_agent: "security-test" }));
+    const sessionId = (JSON.parse(Buffer.from(created.access_token.split(".")[1]!, "base64url").toString("utf8")) as { sid: string }).sid;
+    await requirePool().query("UPDATE auth.sessions SET expires_at = $2::timestamptz + interval '2 hours' WHERE id = $1", [sessionId, now.toISOString()]);
+    unwrap(await sessions.refresh(created.refresh_token));
+    const { rows } = await requirePool().query<{ days: number }>(
+      "SELECT extract(epoch FROM expires_at - $2::timestamptz) / 86400 AS days FROM auth.sessions WHERE id = $1",
+      [sessionId, now.toISOString()],
+    );
+    expect(Number(rows[0]!.days)).toBeGreaterThan(1);
   });
 
   it("rejects a stolen OAuth callback code without its verifier and consumes state once", async () => {

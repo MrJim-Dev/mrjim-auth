@@ -280,7 +280,10 @@ export interface SessionRepository {
   rotate(
     tokenId: UUID,
     replacement: Omit<RefreshTokenRecord, "id" | "issued_at">,
-    options?: RepositoryOperationOptions,
+    options?: RepositoryOperationOptions & {
+      /** Sliding expiry: also move the session's expiry to this time (never earlier). */
+      extendSessionTo?: Date;
+    },
   ): Promise<RefreshTokenRecord>;
   /** Revokes one session. */
   revokeSession(sessionId: UUID, options?: RepositoryOperationOptions): Promise<void>;

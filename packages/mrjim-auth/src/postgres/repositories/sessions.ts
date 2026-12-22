@@ -271,6 +271,7 @@ async function rotateInTransaction(
   tokenId: UUID,
   replacement: Omit<RefreshTokenRecord, "id" | "issued_at">,
   now: Date,
+  extendSessionTo?: Date,
 ): Promise<RefreshTokenRecord> {
   requireTransaction(context.inTransaction);
   const discovered = await discoverRefresh(context, tokenId);
@@ -300,7 +301,9 @@ async function rotateInTransaction(
     current.expires_at <= now
   ) throw tokenNotRotatable(tokenId);
   validateCurrentLineage(current, tokens);
-  validateReplacement(current, session, tokenId, replacement, now);
+  const sessionExpiresAt =
+    extendSessionTo !== undefined && extendSessionTo > session.expires_at ? extendSessionTo : session.expires_at;
+  validateReplacement(current, { ...session, expires_at: sessionExpiresAt }, tokenId, replacement, now);
 
   const marked = await authDb(context)
     .updateTable("refresh_tokens")
@@ -337,7 +340,10 @@ async function rotateInTransaction(
 
   const refreshedSession = await authDb(context)
     .updateTable("sessions")
-    .set({ refreshed_at: now })
+    .set({
+      refreshed_at: now,
+      expires_at: sessionExpiresAt,
+    })
     .where("id", "=", session.id)
     .where("revoked_at", "is", null)
     .where("expires_at", ">", now)
@@ -373,7 +379,7 @@ export function createSessionRepository(context: RepositoryContext): SessionRepo
 
     async rotate(tokenId, replacement, options) {
       return withTransaction(context, (transaction) =>
-        rotateInTransaction(transaction, tokenId, replacement, operationNow(options)),
+        rotateInTransaction(transaction, tokenId, replacement, operationNow(options), options?.extendSessionTo),
       );
     },
 
