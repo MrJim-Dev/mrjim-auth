@@ -40,6 +40,7 @@ import { safeArrayIsArray, safeDefineData, safeStringSlice, safeStringTrim } fro
 import type { StorageClient } from "../storage/client.js";
 
 const clientGlobal = globalThis as unknown as Record<string, unknown>;
+const clientPromise = Promise;
 const clientPromiseResolve = Promise.resolve.bind(Promise);
 const clientPromiseThen = Promise.prototype.then;
 const clientSetTimeout = setTimeout;
@@ -844,6 +845,21 @@ export function createAuthClient(baseUrl: string, publishableKey: string | undef
         }
         const result = await transport.request({ method: "POST", path: "/token", query: [["grant_type", "refresh_token"]], body: { refresh_token: candidate.refresh_token }, operation: "refreshSession" });
         if (result.error !== null) {
+          if (result.error.code === "conflict") {
+            // Another tab rotated this token a moment ago. Its newer session may
+            // not have reached this tab's storage yet; give it a moment, then
+            // use it. The session itself stays signed in either way.
+            for (const wait of [250, 1000, 3000]) {
+              await new clientPromise<void>((resolve) => { clientSetTimeout(resolve, wait); });
+              const newer = await readLatest();
+              if (newer !== null && newer.refresh_token !== candidate.refresh_token) {
+                if (emit) dispatch("TOKEN_REFRESHED", newer, lastRevision, false);
+                scheduleRefresh();
+                return sessionResult(newer);
+              }
+            }
+            return authFailure(result.error);
+          }
           if (result.error.code === "invalid_token" || result.error.code === "token_expired" || result.error.code === "refresh_token_reused" || result.error.code === "session_expired") await clearSession(emit);
           return authFailure(result.error);
         }

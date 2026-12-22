@@ -66,6 +66,8 @@ const SERVER_OPTION_MEMBERS = [
   "requireEmailConfirmation",
   "accessTokenTtlSeconds",
   "refreshTokenTtlSeconds",
+  "refreshReuseGraceSeconds",
+  "slidingSessionExpiry",
 ] as const;
 
 function dataOptionMember(source: object, member: string): unknown {
@@ -438,6 +440,8 @@ function createDefaultServices(
     repository,
     tokens,
     refreshTokenTtlSeconds: options.refreshTokenTtlSeconds,
+    ...(options.refreshReuseGraceSeconds === undefined ? {} : { refreshReuseGraceSeconds: options.refreshReuseGraceSeconds }),
+    ...(options.slidingSessionExpiry === undefined ? {} : { slidingSessionExpiry: options.slidingSessionExpiry }),
     clock,
   });
   const oneTimeTokens = new OneTimeTokenService({

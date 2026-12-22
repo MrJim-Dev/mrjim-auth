@@ -47,6 +47,8 @@ override. The validated server configuration contains:
 | `authorization` | Optional default/protected role keys and wildcard policy. |
 | `accessTokenTtlSeconds` | Integer from 300 to 3,600; default 900. |
 | `refreshTokenTtlSeconds` | Integer from 3,600 to 90 days; default 30 days. |
+| `refreshReuseGraceSeconds` | Integer from 0 to 300; default 0. A refresh token presented again within this many seconds of being rotated gets `409 conflict` instead of revoking the session, which covers several tabs refreshing at once. Later replays are still treated as theft. |
+| `slidingSessionExpiry` | Boolean; default false. When true, every refresh moves the session expiry to `refreshTokenTtlSeconds` from now, so only idle sessions expire. |
 
 Construction does not run migrations. Apply and verify the database schema
 before accepting traffic.

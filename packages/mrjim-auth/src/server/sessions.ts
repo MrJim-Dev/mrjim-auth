@@ -52,6 +52,10 @@ export interface SessionServiceOptions {
   readonly tokens: TokenService;
   /** Maximum refresh-family/session lifetime in seconds. */
   readonly refreshTokenTtlSeconds?: number;
+  /** Seconds after rotation during which a replay gets `conflict` instead of revoking (0 to 300, default 0). */
+  readonly refreshReuseGraceSeconds?: number;
+  /** Extend the session on every refresh so only idle sessions expire (default false). */
+  readonly slidingSessionExpiry?: boolean;
   /** Injectable clock shared with the token service. */
   readonly clock?: () => Date;
 }
@@ -68,6 +72,7 @@ type RefreshOutcome =
   | { readonly kind: "missing" }
   | { readonly kind: "expired" }
   | { readonly kind: "inactive" }
+  | { readonly kind: "superseded" }
   | {
       readonly kind: "reused";
       readonly familyId: UUID;
@@ -172,6 +177,10 @@ function refreshTokenReused(): AuthApiError {
   return new AuthApiError("refresh_token_reused", 401, "Refresh token reuse detected");
 }
 
+function refreshTokenSuperseded(): AuthApiError {
+  return new AuthApiError("conflict", 409, "Refresh token was just rotated; use the newer session");
+}
+
 function internalError(): AuthApiError {
   return new AuthApiError("internal_error", 500, "Internal authentication error");
 }
@@ -232,6 +241,8 @@ export class SessionService {
   private readonly repository: AuthRepository;
   private readonly tokens: Pick<TokenService, "hashOpaqueToken" | "issueAccessToken" | "verifyAccessToken">;
   private readonly refreshTokenTtlSeconds: number;
+  private readonly refreshReuseGraceMs: number;
+  private readonly slidingSessionExpiry: boolean;
   private readonly clock: () => Date;
 
   constructor(options: SessionServiceOptions) {
@@ -243,6 +254,8 @@ export class SessionService {
     const repositoryValue = requiredBoundaryOption(source, "repository", "session repository");
     const tokensValue = requiredBoundaryOption(source, "tokens", "session token service");
     const refreshTokenTtlValue = optionalBoundaryOption(source, "refreshTokenTtlSeconds", "refresh token TTL");
+    const graceValue = optionalBoundaryOption(source, "refreshReuseGraceSeconds", "refresh reuse grace");
+    const slidingValue = optionalBoundaryOption(source, "slidingSessionExpiry", "sliding session expiry");
     const clockValue = optionalBoundaryOption(source, "clock", "session clock");
     assertBoundaryObject(tokensValue, "session token service");
     if (!(tokensValue instanceof TokenService)) {
@@ -256,6 +269,15 @@ export class SessionService {
     ) as unknown as Pick<TokenService, "hashOpaqueToken" | "issueAccessToken" | "verifyAccessToken">;
     this.refreshTokenTtlSeconds =
       (refreshTokenTtlValue as number | undefined) ?? DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
+    const graceSeconds = (graceValue as number | undefined) ?? 0;
+    if (!safeNumberIsSafeInteger(graceSeconds) || graceSeconds < 0 || graceSeconds > 300) {
+      throw new AuthConfigurationError("refresh reuse grace must be between 0 and 300 seconds");
+    }
+    this.refreshReuseGraceMs = graceSeconds * 1000;
+    if (slidingValue !== undefined && typeof slidingValue !== "boolean") {
+      throw new AuthConfigurationError("sliding session expiry must be a boolean");
+    }
+    this.slidingSessionExpiry = slidingValue === true;
     if (
       !safeNumberIsSafeInteger(this.refreshTokenTtlSeconds) ||
       this.refreshTokenTtlSeconds < 3_600 ||
@@ -344,6 +366,18 @@ export class SessionService {
           current.used_at !== null ||
           current.replacement_id !== null
         ) {
+          const usedAt = current.used_at === null ? null : current.used_at.getTime();
+          if (
+            this.refreshReuseGraceMs > 0 &&
+            usedAt !== null &&
+            now.getTime() - usedAt >= 0 &&
+            now.getTime() - usedAt <= this.refreshReuseGraceMs &&
+            current.revoked_at === null &&
+            found.session.revoked_at === null &&
+            found.session.expires_at > now
+          ) {
+            return { kind: "superseded" };
+          }
           return {
             kind: "reused",
             familyId: current.family_id,
@@ -361,12 +395,16 @@ export class SessionService {
         if (user === null || userIsBanned(user, now)) return { kind: "missing" };
 
         const replacementRaw = newOpaqueRefreshToken();
-        const replacementExpiresAt = new Date(
-          Math.min(
-            found.session.expires_at.getTime(),
-            now.getTime() + this.refreshTokenTtlSeconds * 1000,
-          ),
-        );
+        // With sliding expiry every refresh extends the session, so people who
+        // keep using the app stay signed in; an idle session still ends after
+        // the refresh-token TTL. Otherwise tokens never outlive the session.
+        const ttlEnd = new Date(now.getTime() + this.refreshTokenTtlSeconds * 1000);
+        const replacementExpiresAt = this.slidingSessionExpiry
+          ? ttlEnd
+          : new Date(Math.min(found.session.expires_at.getTime(), ttlEnd.getTime()));
+        const extendedSession = this.slidingSessionExpiry && ttlEnd > found.session.expires_at
+          ? { ...found.session, expires_at: ttlEnd }
+          : found.session;
         const replacement: Omit<RefreshTokenRecord, "id" | "issued_at"> = {
           session_id: found.session.id,
           token_hash: this.tokens.hashOpaqueToken(replacementRaw),
@@ -377,8 +415,12 @@ export class SessionService {
           expires_at: replacementExpiresAt,
           revoked_at: null,
         };
-        await transaction.sessions.rotate(current.id, replacement, { now });
-        const accessToken = await this.tokens.issueAccessToken(user, found.session);
+        await transaction.sessions.rotate(
+          current.id,
+          replacement,
+          this.slidingSessionExpiry ? { now, extendSessionTo: extendedSession.expires_at } : { now },
+        );
+        const accessToken = await this.tokens.issueAccessToken(user, extendedSession);
         const publicValue = publicSession(user, accessToken, replacementRaw);
         await transaction.operations.appendAudit(
           {
@@ -418,6 +460,8 @@ export class SessionService {
         return authFailure(invalidRefreshToken());
       case "missing":
         return authFailure(invalidRefreshToken());
+      case "superseded":
+        return authFailure(refreshTokenSuperseded());
       case "reused":
         try {
           await this.containReuse(outcome, normalizedContext, now);
