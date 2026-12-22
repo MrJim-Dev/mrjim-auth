@@ -7,6 +7,7 @@ import type { CustomFetch } from "openid-client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   FacebookOAuthProvider,
+  GitHubOAuthProvider,
   GoogleOAuthProvider,
   OAuthProviderError,
   OidcOAuthProvider,
@@ -356,6 +357,68 @@ describe("OAuth provider adapters with a local HTTPS OIDC server", () => {
     });
     expect(profile.claims).toMatchObject({ sub: "facebook-subject", name: "Facebook User" });
     expect(calls).toEqual(["/oauth/access_token", "/me"]);
+  });
+
+  it("builds a GitHub authorization URL and reads the primary verified email", async () => {
+    const calls: string[] = [];
+    const github = new GitHubOAuthProvider({
+      clientId: "github-client",
+      clientSecret: "github-secret",
+      customFetch: async (input, init) => {
+        const url = new URL(String(input));
+        calls.push(url.pathname);
+        if (url.pathname === "/login/oauth/access_token") {
+          const body = JSON.parse(String(init?.body)) as Record<string, string>;
+          expect(body).toMatchObject({ client_id: "github-client", code: "github-code", code_verifier: VERIFIER });
+          return new Response(JSON.stringify({ access_token: "github-access-token" }), { status: 200 });
+        }
+        if (url.pathname === "/user") {
+          return new Response(JSON.stringify({ id: 4242, login: "octo", name: "Octo Cat", email: "public@example.com", avatar_url: "https://example.com/octo.png" }), { status: 200 });
+        }
+        return new Response(JSON.stringify([
+          { email: "old@example.com", primary: false, verified: true },
+          { email: "octo@example.com", primary: true, verified: true },
+        ]), { status: 200 });
+      },
+    });
+    const authorization = new URL(await github.authorizationUrl({
+      clientId: github.clientId,
+      redirectUri: CALLBACK,
+      state: "github-state",
+      nonce: "github-nonce",
+      scopes: github.scopes,
+      codeChallenge: "challenge-value",
+      codeChallengeMethod: "S256",
+    }));
+    expect(authorization.hostname).toBe("github.com");
+    expect(authorization.searchParams.get("scope")).toBe("read:user user:email");
+    expect(authorization.searchParams.get("code_challenge_method")).toBe("S256");
+    const profile = await github.exchange({
+      code: "github-code",
+      state: "github-state",
+      expectedState: "github-state",
+      redirectUri: CALLBACK,
+      codeVerifier: VERIFIER,
+      nonce: "github-nonce",
+    });
+    expect(profile).toMatchObject({ provider: "github", subject: "4242", issuer: "https://github.com", email: "octo@example.com", emailVerified: true });
+    expect(profile.claims).toMatchObject({ sub: "4242", name: "Octo Cat", preferred_username: "octo" });
+    expect(calls).toEqual(["/login/oauth/access_token", "/user", "/user/emails"]);
+  });
+
+  it("treats a GitHub public email as unverified when the email list is not readable", async () => {
+    const github = new GitHubOAuthProvider({
+      clientId: "github-client",
+      clientSecret: "github-secret",
+      customFetch: async (input) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/login/oauth/access_token") return new Response(JSON.stringify({ access_token: "t" }), { status: 200 });
+        if (path === "/user") return new Response(JSON.stringify({ id: 7, login: "octo", email: "public@example.com" }), { status: 200 });
+        return new Response(JSON.stringify({ message: "Resource not accessible by integration" }), { status: 403 });
+      },
+    });
+    const profile = await github.exchange({ code: "c", state: "s", expectedState: "s", redirectUri: CALLBACK, codeVerifier: VERIFIER, nonce: "n" });
+    expect(profile).toMatchObject({ email: "public@example.com", emailVerified: false });
   });
 
   it("rejects a custom-fetch accessor without invoking it", () => {

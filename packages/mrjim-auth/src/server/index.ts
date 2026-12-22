@@ -68,6 +68,7 @@ export {
 } from "./oauth.js";
 export {
   FacebookOAuthProvider,
+  GitHubOAuthProvider,
   GenericOidcProvider,
   GoogleOAuthProvider,
   OAuthProviderError,

@@ -263,6 +263,7 @@ describe("package export boundaries", () => {
       "EmailService",
       "FacebookOAuthProvider",
       "GenericOidcProvider",
+      "GitHubOAuthProvider",
       "GoogleOAuthProvider",
       "InMemoryRateLimiter",
       "LOGIN_IDENTIFIER_RATE_LIMIT_POLICY",

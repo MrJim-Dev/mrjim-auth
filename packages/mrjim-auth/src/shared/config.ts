@@ -417,6 +417,7 @@ export const authServerOptionsSchema = z
     oauth: z
       .object({
         facebook: oauthClientSchema.optional(),
+        github: oauthClientSchema.optional(),
         google: oauthClientSchema.optional(),
         oidc: oidcClientSchema.optional(),
       })
@@ -443,6 +444,12 @@ export const authServerOptionsSchema = z
      * several tabs refreshing at once. 0 (the default) treats every replay as theft.
      */
     refreshReuseGraceSeconds: z.number().int().min(0).max(300).optional(),
+    /**
+     * Lets an OAuth sign-in join the existing account with the same email when
+     * the provider says the email is verified, instead of failing with
+     * conflict. Off by default.
+     */
+    oauthEmailAutoLink: z.boolean().optional(),
     /** Extend a session's lifetime on every refresh, so only idle sessions expire. */
     slidingSessionExpiry: z.boolean().optional(),
   })
