@@ -4,7 +4,7 @@ import {
   permissionKeySchema,
   redactedMetadataSchema,
   roleKeySchema,
-  safeIdentityDataSchema,
+  sanitizeIdentityData,
   type Identity,
   type Permission,
   type Role,
@@ -69,7 +69,14 @@ export function mapUser(row: Selectable<UsersTable>): User {
   };
 }
 
-/** Map a typed identity row while validating the public identity allowlist. */
+/**
+ * Map a typed identity row, keeping only the public identity allowlist.
+ *
+ * Stored rows can hold claims written before the allowlist existed (for
+ * example identities imported from Supabase with first_name or iss). Reading
+ * them drops those keys instead of failing, so one legacy row cannot break
+ * sign-in for the whole account. Writes still validate strictly.
+ */
 export function mapIdentity(row: Selectable<IdentitiesTable>): Identity {
   return {
     id: row.id,
@@ -77,7 +84,7 @@ export function mapIdentity(row: Selectable<IdentitiesTable>): Identity {
     provider: row.provider,
     provider_subject: row.provider_subject,
     email: row.email,
-    identity_data: safeIdentityDataSchema.parse(row.identity_data),
+    identity_data: sanitizeIdentityData(row.identity_data),
     created_at: iso(row.created_at),
     updated_at: iso(row.updated_at),
   };
